@@ -1,21 +1,18 @@
 const express = require('express');
 const cors = require('cors');
 
-// Unexpected Gradio async errors par server crash hone se bachane ke liye
+// Server crash hone se bachane ke liye safety handlers
 process.on('unhandledRejection', (err) => {
-  console.error('Caught unhandledRejection:', err && err.message ? err.message : err);
+  console.error('UnhandledRejection:', err && err.message ? err.message : err);
 });
 process.on('uncaughtException', (err) => {
-  console.error('Caught uncaughtException:', err && err.message ? err.message : err);
+  console.error('UncaughtException:', err && err.message ? err.message : err);
 });
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '20mb' }));
 
-/**
- * Base64 data URI ya remote HTTP image URL ko Blob mein convert karta hai.
- */
 async function toBlob(imageInput) {
   if (imageInput.startsWith('data:')) {
     const matches = imageInput.match(/^data:(.+?);base64,(.+)$/);
@@ -32,15 +29,13 @@ async function toBlob(imageInput) {
   }
 }
 
-// Health check route (Render server live check karne ke liye)
 app.get('/', (req, res) => {
-  res.send('Virtual Try-On Server (IDM-VTON Classic Mode) is Running!');
+  res.send('Virtual Try-On Server (Free Hugging Face Mode) is Running!');
 });
 
-// Main Virtual Try-On API endpoint
 app.post('/try-on', async (req, res) => {
   try {
-    const { humanImage, garmentImage, description, autoCrop, steps, seed } = req.body;
+    const { humanImage, garmentImage, description } = req.body;
 
     if (!humanImage || !garmentImage) {
       return res.status(400).json({ success: false, error: 'Dono photos zaroori hain.' });
@@ -49,17 +44,9 @@ app.post('/try-on', async (req, res) => {
     const humanBlob = await toBlob(humanImage);
     const garmentBlob = await toBlob(garmentImage);
 
-    // Classic IDM-VTON crisp defaults (autoCrop: false, steps: 30)
-    const useAutoCrop = Boolean(autoCrop === true);
-    const denoiseSteps = Math.min(40, Math.max(20, Number(steps) || 30));
-    const usedSeed =
-      typeof seed === 'number' && Number.isFinite(seed)
-        ? Math.abs(Math.floor(seed)) % 100000
-        : 42;
-
     const { Client } = await import('@gradio/client');
     const client = await Client.connect('yisol/IDM-VTON', {
-      hf_token: process.env.HF_TOKEN || undefined,
+      hf_token: process.env.HF_TOKEN || undefined
     });
 
     const result = await client.predict('/tryon', [
@@ -67,9 +54,9 @@ app.post('/try-on', async (req, res) => {
       garmentBlob,
       description || 'A stylish traditional outfit',
       true,
-      useAutoCrop,
-      denoiseSteps,
-      usedSeed,
+      false,
+      30,
+      42
     ]);
 
     const outputItem = Array.isArray(result.data) ? result.data[0] : result.data;
@@ -79,7 +66,6 @@ app.post('/try-on', async (req, res) => {
       throw new Error('AI se result image nahi mil payi. Dobara try karein.');
     }
 
-    // Output image ko server-side fetch karke base64 mein return karein (fast mobile display ke liye)
     try {
       const headers = process.env.HF_TOKEN ? { Authorization: `Bearer ${process.env.HF_TOKEN}` } : {};
       const imgResp = await fetch(resultUrl, { headers });
@@ -92,12 +78,7 @@ app.post('/try-on', async (req, res) => {
       console.warn('Direct URL fallback:', e.message);
     }
 
-    res.json({
-      success: true,
-      resultUrl,
-      engine: 'yisol/IDM-VTON',
-      seedUsed: usedSeed,
-    });
+    res.json({ success: true, resultUrl });
   } catch (error) {
     console.error('Try-On Error:', error);
     let msg = error.message || 'Server error aa gaya.';
