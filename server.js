@@ -3,7 +3,7 @@ const cors = require('cors');
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '20mb' }));
+app.use(express.json({ limit: '25mb' }));
 
 async function toBlob(imageInput) {
   if (imageInput.startsWith('data:')) {
@@ -21,13 +21,95 @@ async function toBlob(imageInput) {
   }
 }
 
+function mapClothType(category) {
+  const c = String(category || '').toLowerCase();
+  if (c.includes('upper') || c.includes('top') || c.includes('shirt') || c.includes('blouse')) {
+    return 'upper';
+  }
+  if (c.includes('lower') || c.includes('bottom') || c.includes('pant') || c.includes('palazzo') || c.includes('skirt')) {
+    return 'lower';
+  }
+  return 'overall';
+}
+
+function extractImageUrl(output) {
+  if (!output) return null;
+  if (typeof output === 'string') return output;
+  if (Array.isArray(output)) {
+    for (const item of output) {
+      const found = extractImageUrl(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof output === 'object') {
+    if (typeof output.url === 'string') return output.url;
+    if (output.image) return extractImageUrl(output.image);
+  }
+  return null;
+}
+
+async function fetchAsDataUrl(url) {
+  try {
+    const headers = process.env.HF_TOKEN ? { Authorization: `Bearer ${process.env.HF_TOKEN}` } : {};
+    const imgResp = await fetch(url, { headers });
+    if (imgResp.ok) {
+      const mime = imgResp.headers.get('content-type') || 'image/png';
+      const buf = Buffer.from(await imgResp.arrayBuffer());
+      return `data:${mime};base64,${buf.toString('base64')}`;
+    }
+  } catch (e) {
+    console.warn('Direct URL fallback:', e.message);
+  }
+  return url;
+}
+
+async function runKolors(Client, humanBlob, garmentBlob, usedSeed) {
+  console.log('Trying Engine 1: Kwai-Kolors/Kolors-Virtual-Try-On');
+  const client = await Client.connect('Kwai-Kolors/Kolors-Virtual-Try-On', {
+    hf_token: process.env.HF_TOKEN || undefined,
+  });
+
+  const result = await client.predict('/tryon', [
+    humanBlob,
+    garmentBlob,
+    usedSeed,
+    true,
+  ]);
+
+  const url = extractImageUrl(result.data);
+  if (!url) throw new Error('Kolors se result image nahi mili.');
+  return url;
+}
+
+async function runCatVTON(Client, humanBlob, garmentBlob, clothType, usedSeed) {
+  console.log(`Trying Engine 2: zhengchong/CatVTON (mode: ${clothType})`);
+  const client = await Client.connect('zhengchong/CatVTON', {
+    hf_token: process.env.HF_TOKEN || undefined,
+  });
+
+  const result = await client.predict('/submit_function', [
+    { background: humanBlob, layers: [], composite: null },
+    garmentBlob,
+    clothType,
+    40,
+    2.5,
+    usedSeed,
+    'result only',
+  ]);
+
+  const url = extractImageUrl(result.data);
+  if (!url) throw new Error('CatVTON se result image nahi mili.');
+  return url;
+}
+
 app.get('/', (req, res) => {
-  res.send('Virtual Try-On Server (Free Hugging Face Mode) is Running!');
+  res.send('Virtual Try-On Server (Kolors + CatVTON Realistic Mode) is Running!');
 });
 
 app.post('/try-on', async (req, res) => {
   try {
-    const { humanImage, garmentImage, description } = req.body;
+    const { humanImage, garmentImage, category, seed } = req.body;
 
     if (!humanImage || !garmentImage) {
       return res.status(400).json({ success: false, error: 'Dono photos zaroori hain.' });
@@ -35,49 +117,48 @@ app.post('/try-on', async (req, res) => {
 
     const humanBlob = await toBlob(humanImage);
     const garmentBlob = await toBlob(garmentImage);
+    const clothType = mapClothType(category);
+    const usedSeed =
+      typeof seed === 'number' && Number.isFinite(seed)
+        ? Math.abs(Math.floor(seed)) % 100000
+        : Math.floor(Math.random() * 100000);
 
     const { Client } = await import('@gradio/client');
-    const client = await Client.connect("yisol/IDM-VTON", {
-      hf_token: process.env.HF_TOKEN || undefined
-    });
 
-    const result = await client.predict("/tryon", [
-      { background: humanBlob, layers: [], composite: null },
-      garmentBlob,
-      description || "A stylish traditional outfit",
-      true,
-      false,
-      30,
-      42
-    ]);
-
-    const outputItem = Array.isArray(result.data) ? result.data[0] : result.data;
-    let resultUrl = typeof outputItem === 'string' ? outputItem : (outputItem && outputItem.url);
-
-    if (!resultUrl) {
-      throw new Error('AI se result image nahi mil payi. Dobara try karein.');
-    }
+    let rawUrl = null;
+    let usedEngine = '';
+    const errors = [];
 
     try {
-      const headers = process.env.HF_TOKEN ? { Authorization: `Bearer ${process.env.HF_TOKEN}` } : {};
-      const imgResp = await fetch(resultUrl, { headers });
-      if (imgResp.ok) {
-        const mime = imgResp.headers.get('content-type') || 'image/png';
-        const buf = Buffer.from(await imgResp.arrayBuffer());
-        resultUrl = `data:${mime};base64,${buf.toString('base64')}`;
+      rawUrl = await runKolors(Client, humanBlob, garmentBlob, usedSeed);
+      usedEngine = 'Kolors-VTON';
+    } catch (kolorsErr) {
+      console.error('Kolors failed:', kolorsErr.message);
+      errors.push(`Kolors: ${kolorsErr.message}`);
+
+      try {
+        rawUrl = await runCatVTON(Client, humanBlob, garmentBlob, clothType, usedSeed);
+        usedEngine = `CatVTON (${clothType})`;
+      } catch (catErr) {
+        console.error('CatVTON failed:', catErr.message);
+        errors.push(`CatVTON: ${catErr.message}`);
       }
-    } catch (e) {
-      console.warn('Direct URL fallback:', e.message);
     }
 
-    res.json({ success: true, resultUrl });
+    if (!rawUrl) {
+      const combined = errors.join(' | ');
+      if (combined.toLowerCase().includes('quota')) {
+        throw new Error('Dono free AI engines ka daily GPU quota abhi full hai. Thodi der baad try karein.');
+      }
+      throw new Error(`AI Try-On fail hua: ${combined}`);
+    }
+
+    const resultUrl = await fetchAsDataUrl(rawUrl);
+    console.log(`Success via ${usedEngine}`);
+    res.json({ success: true, resultUrl, engine: usedEngine });
   } catch (error) {
     console.error('Try-On Error:', error);
-    let msg = error.message || 'Server error aa gaya.';
-    if (msg.toLowerCase().includes('quota')) {
-      msg = 'Hugging Face ka aaj ka free GPU quota khatam ho gaya hai. Thodi der baad try karein.';
-    }
-    res.status(500).json({ success: false, error: msg });
+    res.status(500).json({ success: false, error: error.message || 'Server error aa gaya.' });
   }
 });
 
